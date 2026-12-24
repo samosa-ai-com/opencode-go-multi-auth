@@ -68,6 +68,7 @@ Click any screenshot to view full resolution.
 - **Per-Key Analytics** — Request count, success/error rate, average latency, token breakdown, last model used, last session ID, observed cost, and quota-error tally.
 - **Stream-Aware Usage Tracking** — Parses token usage from both full JSON and SSE streaming completions. Injects `stream_options.include_usage` for OpenAI-compatible streams.
 - **Circuit Breaker** — Temporarily removes unhealthy keys after 3 consecutive 5xx errors, auto-recovers after 5 minutes.
+- **Per-workspace model access** — Model enablement is per workspace, so a 403 `model access is disabled` moves the request to the next key. `GET /v1/models` and `GET /zen/v1/models` return the union of every active key's catalog, reused for 60 seconds; send `Cache-Control: no-cache` to force a refetch.
 - **Cache-Preserving Header Passthrough** — Forwards `X-Session-Id`, `prompt_cache_key` / `prompt-cache-key`, `cache_control` / `cache-control`, plus both bearer and `x-api-key` auth for broader model compatibility.
 - **Local Web UI Control Room** — Strategy explainer, key deck with inline editing, live usage ledger, quota-error panel, routing tape with per-request route reasons and session IDs, model catalog with visibility controls, and a drift detection banner.
 - **Secure Key Storage** — AES-256-GCM encrypted at rest using PBKDF2-derived key from machine identity.

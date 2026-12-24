@@ -30,6 +30,15 @@ export interface ProxyServerConfig {
   fallbackCooldownMs: number
   keepAliveTimeoutMs: number
   headersTimeoutMs: number
+  /** How long the merged /v1/models catalog is reused. Default 60s. */
+  modelsCacheTtlMs?: number
+}
+
+const MODELS_CACHE_TTL_MS = 60_000
+
+interface ModelList {
+  object: string
+  data: unknown[]
 }
 
 interface RequestPreparation {
@@ -88,6 +97,7 @@ export class ProxyServer {
   // must use the Responses API. Learned on the first 500 per model per
   // process; a restart forgets it and re-learns if Zen ever fixes the route.
   private readonly zenResponsesModelMemo = new Map<string, boolean>()
+  private readonly modelListCache = new Map<string, { keyIds: string; expiresAt: number; list: Promise<ModelList | null> }>()
 
   constructor(
     config: ProxyServerConfig,
@@ -114,6 +124,58 @@ export class ProxyServer {
       this.server.on('error', (err) => reject(err))
       this.server.listen(this.config.port, () => resolve())
     })
+  }
+
+  // One slow or dead key must not delay every catalog request, so the union is
+  // reused for a short TTL. Concurrent misses share one fetch, and a fetch that
+  // fails on every key is not cached.
+  private mergedModelList(
+    upstreamUrl: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<ModelList | null> {
+    const keys = this.keyManager.getActiveKeys()
+    // Compared on read so an added, removed or drained key shows up at once.
+    const keyIds = keys.map((key) => key.id).join(',')
+    const cached = this.modelListCache.get(upstreamUrl)
+    const forceRefresh = /\bno-cache\b/i.test(getHeader(headers, 'cache-control') ?? '')
+    if (cached && !forceRefresh && cached.keyIds === keyIds && cached.expiresAt > Date.now()) return cached.list
+
+    const entry = { keyIds, expiresAt: Infinity, list: this.fetchMergedModelList(keys, upstreamUrl, headers) }
+    this.modelListCache.set(upstreamUrl, entry)
+    void entry.list.then((list) => {
+      if (list) entry.expiresAt = Date.now() + (this.config.modelsCacheTtlMs ?? MODELS_CACHE_TTL_MS)
+      else if (this.modelListCache.get(upstreamUrl) === entry) this.modelListCache.delete(upstreamUrl)
+    })
+    return entry.list
+  }
+
+  private async fetchMergedModelList(
+    keys: ApiKey[],
+    upstreamUrl: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<ModelList | null> {
+    const byId = new Map<string, unknown>()
+    const host = new URL(upstreamUrl).host
+    await Promise.all(keys.map(async (key) => {
+      try {
+        const url = buildUpstreamUrl(upstreamUrl, '/v1/models')
+        const r = await fetch(url, {
+          method: 'GET',
+          headers: buildUpstreamHeaders(headers, key.key, host),
+          signal: AbortSignal.timeout(15000),
+        })
+        if (!r.ok) return
+        const j = (await r.json()) as { data?: Array<Record<string, unknown>> }
+        for (const m of j.data ?? []) {
+          const id = m.id as string | undefined
+          if (id && !byId.has(id)) byId.set(id, m)
+        }
+      } catch {
+        // One key failing must not empty the catalog; the others still serve.
+      }
+    }))
+    if (!byId.size) return null
+    return { object: 'list', data: [...byId.values()] }
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -154,6 +216,19 @@ export class ProxyServer {
         req.url = toResponsesPath(req.url)
         translateZenResponses = true
         includeUsage = this.bodyRequestsUsage(body)
+      }
+    }
+
+    // Model catalogs are per-workspace: a model enabled on one pooled key may be
+    // absent from another key's catalog. Serve the models list as the union
+    // across keys, so newly enabled or released models appear without a restart.
+    // Falls through to single-key forwarding if every catalog fetch fails.
+    if (req.method === 'GET' && (targetPath === '/v1/models' || targetPath === '/zen/v1/models')) {
+      const merged = await this.mergedModelList(upstreamUrl, headers)
+      if (merged) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(merged))
+        return
       }
     }
 
@@ -369,6 +444,32 @@ export class ProxyServer {
             if (remainingKeys === 0) {
               await this.notifier.allKeysExhausted(this.keyManager.getKeys().filter((entry) => entry.enabled).length)
             }
+            continue
+          }
+        }
+
+        // Model access is per-workspace: one pooled key's workspace may have a
+        // model disabled while another's has it enabled. A 403 saying so is a
+        // property of this key, not of the request, so fail over to the next
+        // key instead of returning the denial. When every key denies the
+        // model, the last response falls through to the normal return below.
+        if (upstreamRes.status === 403 && attempt < maxAttempts - 1) {
+          const deniedBody = await responseTextPromise
+          if (/model access is disabled/i.test(deniedBody)) {
+            this.keyManager.recordRequest(key.id, {
+              statusCode: upstreamRes.status,
+              durationMs: duration,
+              model: prepared.model,
+              sessionId: upstreamSessionId ?? sessionKey ?? null,
+              successful: false,
+            })
+            attemptedKeyIds.add(key.id)
+            this.logStream.emit(this.logger, 'warn',
+              `Key "${key.alias}" denied model ${prepared.model ?? '?'} (HTTP 403), failing over`, {
+                method: req.method, path: targetPath, statusCode: 403, keyAlias: key.alias, keyId: key.id,
+                model: prepared.model, strategy, routeReason: reason, upstream: isZenRequest ? 'zen' : 'go',
+              })
+            upstreamRes.body?.cancel().catch(() => {})
             continue
           }
         }

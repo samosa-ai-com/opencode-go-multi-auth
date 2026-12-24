@@ -320,7 +320,9 @@ export class DashboardServer {
       const start = Date.now()
       try {
         const upstreamRes = await fetch(`http://127.0.0.1:${this.proxyPort}/v1/models`, {
+          // no-cache: a test must reach the upstream, not the proxy's catalog cache.
           headers: {
+            'Cache-Control': 'no-cache',
             'x-api-key': key.key,
             'Authorization': `Bearer ${key.key}`,
           },
