@@ -2,8 +2,10 @@ import { KeyManager } from './key-manager.js'
 import { CircuitBreaker } from './circuit-breaker.js'
 import { QuotaTracker } from './quota-tracker.js'
 import { ProxyServer } from '../proxy/server.js'
+import { parseResponsesModels } from '../proxy/responses-adapter.js'
 import { DashboardServer } from '../dashboard/server.js'
 import { LogStream } from '../logging/log-stream.js'
+import { isDashboardAuthorized, isSameOrigin, readAuthSettings } from '../auth.js'
 import { createLogger, getPluginMode, logToFile } from '../logging/logger.js'
 import { SecureStore } from '../storage/secure-store.js'
 import { ConfigStore } from '../storage/config-store.js'
@@ -56,6 +58,7 @@ function loadEnvConfig(): Partial<RouterConfig> {
     keepAliveTimeoutMs: readPositiveInt(process.env.KEEP_ALIVE_TIMEOUT_MS, DEFAULT_CONFIG.keepAliveTimeoutMs),
     headersTimeoutMs: readPositiveInt(process.env.HEADERS_TIMEOUT_MS, DEFAULT_CONFIG.headersTimeoutMs),
     usagePollMs: readPositiveInt(process.env.USAGE_POLL_MS, DEFAULT_CONFIG.usagePollMs),
+    goResponsesModels: parseResponsesModels(process.env.GO_RESPONSES_MODELS, DEFAULT_CONFIG.goResponsesModels),
   }
 }
 
@@ -136,6 +139,8 @@ export async function createRouter(
     logToFile('info', `NTFY notifications enabled → ${mergedConfig.ntfyUrl}`)
   }
 
+  const auth = readAuthSettings()
+
   const proxyServer = new ProxyServer(
     {
       port: mergedConfig.proxyPort,
@@ -146,6 +151,8 @@ export async function createRouter(
       fallbackCooldownMs: mergedConfig.cooldownMs,
       keepAliveTimeoutMs: mergedConfig.keepAliveTimeoutMs,
       headersTimeoutMs: mergedConfig.headersTimeoutMs,
+      clientToken: auth.clientToken,
+      goResponsesModels: mergedConfig.goResponsesModels,
     },
     keyManager,
     circuitBreaker,
@@ -167,12 +174,21 @@ export async function createRouter(
     configStore,
     notifier,
     usagePoller,
+    auth,
   )
 
   await proxyServer.start()
   const httpServer = await dashboardServer.start()
-  logStream.attach(httpServer)
+  logStream.attach(
+    httpServer,
+    (req) => isDashboardAuthorized(req.headers, auth.dashboardPassword) && isSameOrigin(req.headers),
+  )
   usagePoller.start()
+  logStream.emit(
+    logger,
+    'info',
+    `Access control: proxy client token ${auth.clientToken ? 'required' : 'OFF'}, dashboard password ${auth.dashboardPassword ? 'required' : 'OFF'}`,
+  )
 
   logStream.emit(logger, 'info', `Dashboard UI: http://localhost:${mergedConfig.dashboardPort}`)
   logStream.emit(logger, 'info', `Proxy server: http://localhost:${mergedConfig.proxyPort}`)

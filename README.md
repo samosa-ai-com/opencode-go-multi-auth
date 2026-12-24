@@ -99,6 +99,8 @@ The cloned repo must stay — the plugin loader points to its `dist/` directory.
 
 ## Updating an existing installation
 
+> **Breaking change:** the proxy and dashboard now listen on `127.0.0.1` only. Earlier versions listened on all interfaces. If you reach the router from another machine or container, read [Network access](#network-access-breaking-change) before you restart.
+
 If you installed the router from the default branch, update it from the repository root:
 
 ```bash
@@ -323,6 +325,15 @@ Set these in your shell or service file. The app reads from `process.env` — it
 | `REQUEST_TIMEOUT_MS` | `0` | Wall-clock cap on the upstream HTTP round-trip in ms. `0` = disabled, matching OpenCode's no-timeout default for the opencode-go provider. |
 | `UPSTREAM_HUNG_TIMEOUT_MS` | `0` | Safety net that aborts the upstream fetch if no response is received at all within this window. `0` = disabled. Cleared as soon as the upstream starts sending bytes. |
 | `USAGE_POLL_MS` | `60000` | How often each key's usage limits are polled from the upstream `/usage` endpoint, in ms. `0` disables polling; the minimum effective interval is 15000. Display-only. |
+| `ROUTER_CLIENT_TOKEN` | — | If set, every proxy request must carry it as `Authorization: Bearer <token>` or `x-api-key: <token>`, otherwise 401. The client's own credential is discarded and a pooled key is injected, so use this whenever the proxy is reachable by anyone but you. |
+| `DASHBOARD_PASSWORD` | — | If set, the dashboard (pages, `/api/*`, the live-log WebSocket) requires HTTP Basic auth with this password (any username). Browser writes must also come from the dashboard's own origin. `/healthz` stays open for the plugin and `restart-router.sh`, and returns only `{"ok":true}` without the password. |
+| `GO_RESPONSES_MODELS` | — (off) | Go models to serve through the upstream Responses API: comma-separated model ids, or `*` for every Go model. Empty or `off` disables it. For a listed model, `/v1/chat/completions` and `/v1/messages` requests are translated to `/v1/responses` and the reply is translated back, so per-message `phase` tags reach models that need them (for example `muse-ember-1.1-free`). A request with content that has no Responses equivalent is forwarded untouched and logged as a warning. |
+
+### Network access (breaking change)
+
+Both servers now listen on `127.0.0.1` only. Earlier versions listened on all interfaces, so access over the LAN, from another host or container, or through a published Docker port stops working after you upgrade. IPv6 loopback (`[::1]`) is not bound either.
+
+To keep remote access, run a tunnel or reverse proxy on the same machine in front of the two ports, and set both `ROUTER_CLIENT_TOKEN` and `DASHBOARD_PASSWORD`.
 
 ### Ports
 

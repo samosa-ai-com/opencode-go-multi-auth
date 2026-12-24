@@ -37,6 +37,8 @@ export interface StoredKeyRuntimeState {
   id: string
   status: string
   cooldownUntil: number | null
+  // Absent in state files written before per-upstream cooldowns existed.
+  zenCooldownUntil?: number | null
   consecutiveErrors: number
   tokensUsed: number
   costAccumulated: number

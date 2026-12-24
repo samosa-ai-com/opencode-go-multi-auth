@@ -1,12 +1,33 @@
 /**
- * OpenCode Zen serves the Responses API. Its `/v1/chat/completions` route
- * still exists, but returns 500 for the free contributor models, so a
- * config-declared provider (which always speaks chat/completions) cannot
- * reach Zen at all.
+ * chat/completions <-> Responses translation.
  *
- * This module translates chat/completions <-> responses for the Zen
- * upstream only, so those models stay reachable through the pool.
+ * Two reasons the router translates instead of passing chat through:
+ *
+ * 1. OpenCode Zen serves the Responses API. Its `/v1/chat/completions` route
+ *    still exists, but returns 500 for the free contributor models, so a
+ *    config-declared provider (which always speaks chat/completions) cannot
+ *    reach Zen at all.
+ * 2. Reasoning models such as muse-ember-1.1-free rely on the per-message
+ *    `phase` tag of the Responses API: a preamble tagged `commentary` tells
+ *    the model its turn is not over. chat/completions has no field for it and
+ *    the upstream's own chat->Responses conversion drops it, so every
+ *    narration before a tool call reaches the model untagged and it ends the
+ *    turn with no tool call. Translating here lets the router send the tag.
  */
+
+import { restoreToolName, shortenToolName } from './tool-names.js'
+
+/** `reasoning_details[].format` the upstream chat endpoint uses for Responses reasoning items. */
+const REASONING_FORMAT = 'openai-responses-v1'
+
+export interface ResponsesRequestOptions {
+  /**
+   * Mirror what native OpenCode sends to the Responses API: system prompt as a
+   * `developer` message, typed message items, `store: false`, encrypted
+   * reasoning requested, function tools explicitly non-strict (chat default).
+   */
+  native?: boolean
+}
 
 const CHAT_COMPLETIONS_SUFFIX = '/chat/completions'
 
@@ -28,7 +49,7 @@ export function toResponsesPath(url: string): string {
  * Returns null when the body is not parseable, so the caller can forward it
  * untouched rather than fail the request.
  */
-export function toResponsesRequestBody(body: Buffer): Buffer | null {
+export function toResponsesRequestBody(body: Buffer, options: ResponsesRequestOptions = {}): Buffer | null {
   let parsed: Record<string, unknown>
   try {
     parsed = JSON.parse(body.toString('utf8'))
@@ -40,7 +61,7 @@ export function toResponsesRequestBody(body: Buffer): Buffer | null {
   const messages = parsed.messages
   if (!Array.isArray(messages)) return null
 
-  const input = toResponsesInput(messages)
+  const input = toResponsesInput(messages, options.native === true)
   // Null means a message part has no Responses equivalent (e.g. an
   // image_url or other non-text content part we cannot translate). Fail open
   // so the caller forwards the request natively instead of sending a
@@ -50,12 +71,14 @@ export function toResponsesRequestBody(body: Buffer): Buffer | null {
     model: parsed.model,
     input,
   }
-  // The Responses API names the output budget differently. Both are passed
-  // through verbatim: a caller's budget is the caller's choice, even though
-  // reasoning models can spend all of it before emitting any text.
+  // The Responses API names the output budget differently. Budgets >= 16 are
+  // passed through verbatim: a caller's budget is the caller's choice, even
+  // though reasoning models can spend all of it before emitting any text.
+  // Upstream (Ember) requires max_output_tokens >= 16, so tiny budgets clamp up.
   if (parsed.max_tokens != null) translated.max_output_tokens = parsed.max_tokens
   if (parsed.max_completion_tokens != null) translated.max_output_tokens = parsed.max_completion_tokens
   if (parsed.max_output_tokens != null) translated.max_output_tokens = parsed.max_output_tokens
+  if (typeof translated.max_output_tokens === 'number') translated.max_output_tokens = Math.max(16, translated.max_output_tokens)
   for (const key of ['temperature', 'top_p', 'stream', 'metadata', 'parallel_tool_calls']) {
     if (parsed[key] !== undefined) translated[key] = parsed[key]
   }
@@ -75,13 +98,19 @@ export function toResponsesRequestBody(body: Buffer): Buffer | null {
       ? record.function as Record<string, unknown>
       : null
     translated.tool_choice = fn && typeof fn.name === 'string'
-      ? { type: 'function', name: fn.name }
+      ? { type: 'function', name: shortenToolName(fn.name) }
       : choice
   }
   // chat/completions names the effort budget top-level `reasoning_effort`; the
   // Responses API nests it under `reasoning.effort`.
   if (parsed.reasoning_effort !== undefined) {
     translated.reasoning = { effort: parsed.reasoning_effort }
+  }
+  if (options.native) {
+    // Native OpenCode never stores responses and asks for the encrypted
+    // reasoning item back so the next turn can replay it.
+    translated.store = false
+    translated.include = ['reasoning.encrypted_content']
   }
   // Structured output moves from `response_format` to `text.format`, and
   // json_schema's inner envelope is unwrapped. type:"text" is the Responses
@@ -106,10 +135,11 @@ export function toResponsesRequestBody(body: Buffer): Buffer | null {
       const schema = fn as Record<string, unknown>
       return {
         type: 'function',
-        name: schema.name,
+        name: shortenToolName(schema.name),
         description: schema.description,
         parameters: schema.parameters,
-        ...(schema.strict !== undefined ? { strict: schema.strict } : {}),
+        // The Responses API defaults function tools to strict; chat does not.
+        ...(schema.strict !== undefined ? { strict: schema.strict } : options.native ? { strict: false } : {}),
       }
     })
   }
@@ -126,10 +156,16 @@ export function toResponsesRequestBody(body: Buffer): Buffer | null {
  * `function_call_output` items rather than as message fields, so a
  * conversation replayed without this translation loses every tool exchange.
  *
+ * Assistant turns become `[reasoning..., message, function_call...]`. The
+ * message carries `phase`: `commentary` when the turn also calls tools (the
+ * narration is a preamble, the turn continues), `final_answer` otherwise.
+ * Reasoning items are rebuilt from the `reasoning_details` the client echoed
+ * back, so the model keeps its chain of thought across tool turns.
+ *
  * Returns null when any message part has no Responses equivalent, so the
  * caller can fail open and forward the request natively.
  */
-function toResponsesInput(messages: unknown[]): unknown[] | null {
+function toResponsesInput(messages: unknown[], native: boolean): unknown[] | null {
   const input: unknown[] = []
   for (const message of messages) {
     if (!message || typeof message !== 'object') {
@@ -148,37 +184,138 @@ function toResponsesInput(messages: unknown[]): unknown[] | null {
       continue
     }
 
-    const toolCalls = record.tool_calls
-    if (record.role === 'assistant' && Array.isArray(toolCalls) && toolCalls.length > 0) {
-      if (record.content) {
-        const content = toResponsesContent(record.content)
+    if (record.role === 'assistant') {
+      const toolCalls = Array.isArray(record.tool_calls) ? record.tool_calls : []
+      const reasoning = reasoningInputItems(record.reasoning_details)
+      const hasContent = record.content !== undefined && record.content !== null && record.content !== ''
+      if (toolCalls.length === 0 && reasoning.length === 0 && !hasContent) {
+        input.push(record)
+        continue
+      }
+      input.push(...reasoning)
+      if (hasContent) {
+        const content = toOutputContent(record.content)
         if (content === null) return null
-        input.push({ role: 'assistant', content })
+        input.push({
+          type: 'message',
+          role: 'assistant',
+          status: 'completed',
+          phase: toolCalls.length > 0 ? 'commentary' : 'final_answer',
+          content,
+        })
       }
       for (const call of toolCalls) {
         if (!call || typeof call !== 'object') continue
         const entry = call as Record<string, unknown>
         const fn = (entry.function ?? {}) as Record<string, unknown>
+        const callId = entry.id
         input.push({
           type: 'function_call',
-          call_id: entry.id,
-          name: fn.name,
+          ...(native && typeof callId === 'string' ? { id: callId.startsWith('call_') ? `fc_${callId.slice(5)}` : callId } : {}),
+          call_id: callId,
+          name: shortenToolName(fn.name),
           arguments: typeof fn.arguments === 'string' ? fn.arguments : JSON.stringify(fn.arguments ?? {}),
+          ...(native ? { status: 'completed' } : {}),
         })
       }
       continue
     }
 
-    if (typeof record.content !== 'string' && record.content !== undefined && record.content !== null) {
-      const content = toResponsesContent(record.content)
+    if (native && (record.role === 'system' || record.role === 'developer' || record.role === 'user')) {
+      const content = typeof record.content === 'string' && record.role !== 'user'
+        ? record.content
+        : toResponsesContent(typeof record.content === 'string' ? [{ type: 'text', text: record.content }] : record.content)
       if (content === null) return null
-      input.push({ ...record, content })
+      input.push({ type: 'message', role: record.role === 'system' ? 'developer' : record.role, content })
       continue
     }
 
-    input.push(record)
+    // A legacy `role: "function"` message names the function it answers. Copy
+    // the message only when that name is over the limit, so every other
+    // message is forwarded exactly as before.
+    const forwarded = shortenedFunctionMessage(record)
+
+    if (typeof record.content !== 'string' && record.content !== undefined && record.content !== null) {
+      const content = toResponsesContent(record.content)
+      if (content === null) return null
+      input.push({ ...forwarded, content })
+      continue
+    }
+
+    input.push(forwarded)
   }
   return input
+}
+
+function shortenedFunctionMessage(record: Record<string, unknown>): Record<string, unknown> {
+  if (record.role !== 'function' || typeof record.name !== 'string') return record
+  const name = shortenToolName(record.name)
+  return name === record.name ? record : { ...record, name }
+}
+
+/**
+ * `reasoning_details` echoed back by the client -> Responses `reasoning` input
+ * items. Only the encrypted items this router (or the upstream chat endpoint)
+ * emitted are rebuilt; details in any other format are not ours to replay.
+ */
+function reasoningInputItems(details: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(details)) return []
+  const found: { position: number; order: number; item: Record<string, unknown> }[] = []
+  details.forEach((detail, order) => {
+    if (!detail || typeof detail !== 'object') return
+    const d = detail as Record<string, unknown>
+    if (d.type !== 'reasoning.encrypted' || typeof d.data !== 'string' || !d.data) return
+    if (d.format !== undefined && d.format !== REASONING_FORMAT) return
+    const meta = d.opencode && typeof d.opencode === 'object' ? d.opencode as Record<string, unknown> : {}
+    const item: Record<string, unknown> = { type: 'reasoning', encrypted_content: d.data, summary: [] }
+    if (typeof d.id === 'string' && d.id) item.id = d.id
+    found.push({ position: typeof meta.position === 'number' ? meta.position : order, order, item })
+  })
+  found.sort((a, b) => a.position - b.position || a.order - b.order)
+  return found.map((entry) => entry.item)
+}
+
+/** One Responses reasoning output item -> the `reasoning_details` entry chat clients echo back. */
+function reasoningDetail(item: Record<string, unknown>, position: unknown, ordinal: number): Record<string, unknown> | null {
+  if (typeof item.encrypted_content !== 'string' || !item.encrypted_content) return null
+  return {
+    format: REASONING_FORMAT,
+    ...(typeof item.id === 'string' ? { id: item.id } : {}),
+    opencode: { position: typeof position === 'number' ? position : ordinal },
+    index: ordinal,
+    type: 'reasoning.encrypted',
+    data: item.encrypted_content,
+  }
+}
+
+function collectReasoningDetails(output: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(output)) return []
+  const details: Record<string, unknown>[] = []
+  output.forEach((entry, position) => {
+    if (!entry || typeof entry !== 'object') return
+    const item = entry as Record<string, unknown>
+    if (item.type !== 'reasoning') return
+    const detail = reasoningDetail(item, position, details.length)
+    if (detail) details.push(detail)
+  })
+  return details
+}
+
+/** chat assistant `content` (string or text parts) -> Responses `output_text` parts. */
+function toOutputContent(content: unknown): unknown[] | null {
+  if (typeof content === 'string') return [{ type: 'output_text', text: content }]
+  if (!Array.isArray(content)) return null
+  const out: unknown[] = []
+  for (const part of content) {
+    if (!part || typeof part !== 'object') continue
+    const p = part as Record<string, unknown>
+    if ((p.type === 'text' || p.type === 'output_text') && typeof p.text === 'string') {
+      out.push({ type: 'output_text', text: p.text })
+    } else {
+      return null
+    }
+  }
+  return out
 }
 
 /**
@@ -234,7 +371,7 @@ function collectText(output: unknown): string {
   return text
 }
 
-function collectToolCalls(output: unknown): Record<string, unknown>[] {
+function collectToolCalls(output: unknown, toolNames: ReadonlyMap<string, string>): Record<string, unknown>[] {
   if (!Array.isArray(output)) return []
   const calls: Record<string, unknown>[] = []
   for (const item of output) {
@@ -244,7 +381,7 @@ function collectToolCalls(output: unknown): Record<string, unknown>[] {
     calls.push({
       id: record.call_id ?? record.id,
       type: 'function',
-      function: { name: record.name, arguments: record.arguments ?? '{}' },
+      function: { name: restoreToolName(record.name, toolNames), arguments: record.arguments ?? '{}' },
     })
   }
   return calls
@@ -272,6 +409,9 @@ function mapUsage(usage: unknown): Record<string, unknown> | undefined {
     completion_tokens: u.output_tokens ?? 0,
     total_tokens: u.total_tokens ?? 0,
   }
+  // Billing fields some upstreams attach to usage; clients that show cost read them.
+  if (typeof u.cost === 'number') mapped.cost = u.cost
+  if (u.opencode && typeof u.opencode === 'object') mapped.opencode = u.opencode
   const inputDetails = u.input_tokens_details as Record<string, unknown> | undefined
   if (inputDetails && typeof inputDetails.cached_tokens === 'number') {
     mapped.prompt_tokens_details = { cached_tokens: inputDetails.cached_tokens }
@@ -283,8 +423,11 @@ function mapUsage(usage: unknown): Record<string, unknown> | undefined {
   return mapped
 }
 
-/** Non-streaming responses payload -> chat/completions payload. */
-export function toChatCompletion(payload: string): string {
+/**
+ * Non-streaming responses payload -> chat/completions payload. `toolNames` maps
+ * the shortened tool names the router sent upstream back to the client's own.
+ */
+export function toChatCompletion(payload: string, toolNames: ReadonlyMap<string, string> = new Map()): string {
   let parsed: Record<string, unknown>
   try {
     parsed = JSON.parse(payload)
@@ -296,12 +439,14 @@ export function toChatCompletion(payload: string): string {
   if (!parsed || typeof parsed !== 'object' || parsed.error) return payload
   if (parsed.object !== 'response') return payload
 
-  const toolCalls = collectToolCalls(parsed.output)
+  const toolCalls = collectToolCalls(parsed.output, toolNames)
   const message: Record<string, unknown> = {
     role: 'assistant',
     content: collectText(parsed.output) || null,
   }
   if (toolCalls.length) message.tool_calls = toolCalls
+  const reasoningDetails = collectReasoningDetails(parsed.output)
+  if (reasoningDetails.length) message.reasoning_details = reasoningDetails
 
   return JSON.stringify({
     id: parsed.id,
@@ -335,13 +480,20 @@ export class SseTranslator {
   // re-emitting args the client already accumulated.
   private readonly streamedToolCalls = new Map<string, number>()
   private readonly includeUsage: boolean
+  // Shortened tool name the upstream returns -> the name the client sent.
+  private readonly toolNames: ReadonlyMap<string, string>
+  // Encrypted reasoning items seen so far. The upstream chat endpoint delivers
+  // them in the final frame, next to finish_reason, so the same is done here:
+  // clients accumulate them per message either way.
+  private readonly reasoningDetails: Record<string, unknown>[] = []
 
   // A chat/completions client sees usage only when it asked for it via
   // stream_options.include_usage; the Responses stream always carries it in
   // response.completed, so we must remember the client's choice and emit a
   // usage chunk only when it opted in.
-  constructor(includeUsage = false) {
+  constructor(includeUsage = false, toolNames: ReadonlyMap<string, string> = new Map()) {
     this.includeUsage = includeUsage
+    this.toolNames = toolNames
   }
 
   translate(eventName: string, data: string): string {
@@ -373,6 +525,11 @@ export class SseTranslator {
     // streamed for this call, done stays silent so args are not duplicated.
     if (eventName === 'response.output_item.done') {
       const item = parsed.item as Record<string, unknown> | undefined
+      if (item?.type === 'reasoning') {
+        const detail = reasoningDetail(item, parsed.output_index, this.reasoningDetails.length)
+        if (detail) this.reasoningDetails.push(detail)
+        return ''
+      }
       if (!item || item.type !== 'function_call') return ''
       const key = toolCallKey(parsed.output_index, item)
       const known = key !== null ? this.streamedToolCalls.get(key) : undefined
@@ -385,7 +542,7 @@ export class SseTranslator {
             index,
             id: item.call_id ?? item.id,
             type: 'function',
-            function: { name: item.name, arguments: item.arguments ?? '{}' },
+            function: { name: restoreToolName(item.name, this.toolNames), arguments: item.arguments ?? '{}' },
           },
         ],
       }, null)
@@ -404,7 +561,7 @@ export class SseTranslator {
             index,
             id: item.call_id ?? item.id,
             type: 'function',
-            function: { name: item.name, arguments: '' },
+            function: { name: restoreToolName(item.name, this.toolNames), arguments: '' },
           },
         ],
       }, null)
@@ -434,7 +591,10 @@ export class SseTranslator {
       const response = parsed.response as Record<string, unknown> | undefined
       const reason = this.toolCallIndex > 0 ? 'tool_calls' : finishReason(response?.status)
       const usage = this.includeUsage ? mapUsage(response?.usage) : undefined
-      return this.frame({}, reason) + this.usageFrame(usage) + 'data: [DONE]\n\n'
+      // A stream that never delivered output_item.done for a reasoning item
+      // still has it in the final response object.
+      const details = this.reasoningDetails.length ? this.reasoningDetails : collectReasoningDetails(response?.output)
+      return this.frame(details.length ? { reasoning_details: details } : {}, reason) + this.usageFrame(usage) + 'data: [DONE]\n\n'
     }
 
     if (eventName === 'response.failed' || eventName === 'error') {

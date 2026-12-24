@@ -20,6 +20,7 @@ export type {
   StoredApiKey,
   KeySelection,
   KeySelectionContext,
+  UpstreamName,
 } from './router/types.js'
 export type { RouterBootstrapOptions } from './router/index.js'
 export {

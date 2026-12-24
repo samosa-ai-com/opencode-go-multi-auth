@@ -1,5 +1,8 @@
 export type KeyStatus = 'active' | 'cooldown' | 'exhausted' | 'error'
 
+// Go and Zen are separate upstreams with separate limits, so a key cools down per upstream.
+export type UpstreamName = 'go' | 'zen'
+
 export interface QuotaErrorSignal {
   statusCode: number
   occurredAt: number
@@ -32,7 +35,9 @@ export interface ApiKey {
   priority: number
   weight: number
   status: KeyStatus
+  // status/cooldownUntil are the Go cooldown; Zen has its own timer.
   cooldownUntil: number | null
+  zenCooldownUntil: number | null
   consecutiveErrors: number
   tokensUsed: number
   costAccumulated: number
@@ -78,6 +83,7 @@ export interface RoutingStrategyInfo {
 
 export interface KeySelectionContext {
   excludeKeyIds?: Set<string>
+  upstream?: UpstreamName
 }
 
 export interface KeySelection {
@@ -102,6 +108,8 @@ export interface RouterConfig {
   keepAliveTimeoutMs: number
   headersTimeoutMs: number
   usagePollMs: number
+  /** Go models served through the Responses API; chat and Messages requests for them are translated. */
+  goResponsesModels: string[]
 }
 
 export const ROUTING_STRATEGIES: RoutingStrategyInfo[] = [
@@ -173,6 +181,7 @@ export const DEFAULT_CONFIG: RouterConfig = {
   keepAliveTimeoutMs: 5 * 60 * 1000,
   headersTimeoutMs: 60 * 1000,
   usagePollMs: 60 * 1000,
+  goResponsesModels: [],
 }
 
 export enum CircuitState {
