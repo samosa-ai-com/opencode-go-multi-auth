@@ -7,6 +7,7 @@ import type {
   QuotaErrorSignal,
   RouterConfig,
   StoredApiKey,
+  UpstreamName,
 } from './types.js'
 import { RoutingStrategy } from './types.js'
 import type { StoredKeyRuntimeState } from '../storage/runtime-state-store.js'
@@ -27,19 +28,32 @@ export class KeyManager {
     return this.keys
   }
 
-  getActiveKeys(): ApiKey[] {
+  getActiveKeys(upstream: UpstreamName = 'go'): ApiKey[] {
     const now = Date.now()
-    return this.keys.filter(k => {
-      if (!k.enabled) return false
-      if (k.status === 'active') return true
-      if (k.status === 'cooldown' && k.cooldownUntil && k.cooldownUntil <= now) {
-        k.status = 'active'
-        k.cooldownUntil = null
-        this.onChange?.()
-        return true
-      }
-      return false
-    })
+    return this.keys.filter(k => this.isAvailableFor(k, upstream, now))
+  }
+
+  // Whether the key can serve a request to this upstream right now. Only that
+  // upstream's cooldown counts, and an expired one clears itself here.
+  isAvailableFor(key: ApiKey, upstream: UpstreamName = 'go', now = Date.now()): boolean {
+    if (!key.enabled) return false
+    if (upstream === 'zen') {
+      // status 'cooldown' is the Go cooldown, so it does not block Zen.
+      if (key.status === 'exhausted' || key.status === 'error') return false
+      if (!key.zenCooldownUntil) return true
+      if (key.zenCooldownUntil > now) return false
+      key.zenCooldownUntil = null
+      this.onChange?.()
+      return true
+    }
+    if (key.status === 'active') return true
+    if (key.status === 'cooldown' && key.cooldownUntil && key.cooldownUntil <= now) {
+      key.status = 'active'
+      key.cooldownUntil = null
+      this.onChange?.()
+      return true
+    }
+    return false
   }
 
   getKeyById(id: string): ApiKey | undefined {
@@ -58,6 +72,7 @@ export class KeyManager {
       weight: this.normalizeWeight(options?.weight),
       status: 'active',
       cooldownUntil: null,
+      zenCooldownUntil: null,
       consecutiveErrors: 0,
       tokensUsed: 0,
       costAccumulated: 0,
@@ -93,6 +108,7 @@ export class KeyManager {
 
       key.status = this.normalizeStatus(state.status)
       key.cooldownUntil = typeof state.cooldownUntil === 'number' ? state.cooldownUntil : null
+      key.zenCooldownUntil = typeof state.zenCooldownUntil === 'number' ? state.zenCooldownUntil : null
       key.consecutiveErrors = this.normalizeNumber(state.consecutiveErrors)
       key.tokensUsed = this.normalizeNumber(state.tokensUsed)
       key.costAccumulated = this.normalizeNumber(state.costAccumulated)
@@ -174,11 +190,16 @@ export class KeyManager {
     }
   }
 
-  markExhausted(id: string, cooldownMs: number, signal?: QuotaErrorSignal): void {
+  markExhausted(id: string, cooldownMs: number, signal?: QuotaErrorSignal, upstream: UpstreamName = 'go'): void {
     const key = this.getKeyById(id)
     if (!key) return
-    key.status = 'cooldown'
-    key.cooldownUntil = Date.now() + cooldownMs
+    const until = Date.now() + cooldownMs
+    if (upstream === 'zen') {
+      key.zenCooldownUntil = until
+    } else {
+      key.status = 'cooldown'
+      key.cooldownUntil = until
+    }
     if (signal) {
       key.quotaErrorCount += 1
       key.lastQuotaError = signal
@@ -207,6 +228,7 @@ export class KeyManager {
     if (!key) return
     key.status = 'active'
     key.cooldownUntil = null
+    key.zenCooldownUntil = null
     key.consecutiveErrors = 0
     this.clearQuotaError(id)
   }
@@ -217,6 +239,7 @@ export class KeyManager {
     key.enabled = enabled
     if (!enabled) {
       key.cooldownUntil = null
+      key.zenCooldownUntil = null
     } else if (key.status === 'cooldown' && key.cooldownUntil && key.cooldownUntil <= Date.now()) {
       key.status = 'active'
       key.cooldownUntil = null
@@ -291,6 +314,7 @@ export class KeyManager {
       id: key.id,
       status: key.status,
       cooldownUntil: key.cooldownUntil,
+      zenCooldownUntil: key.zenCooldownUntil,
       consecutiveErrors: key.consecutiveErrors,
       tokensUsed: key.tokensUsed,
       costAccumulated: key.costAccumulated,
@@ -309,7 +333,7 @@ export class KeyManager {
 
   private getCandidateKeys(context: KeySelectionContext): ApiKey[] {
     const excluded = context.excludeKeyIds ?? new Set<string>()
-    return this.getActiveKeys().filter((key) => !excluded.has(key.id))
+    return this.getActiveKeys(context.upstream).filter((key) => !excluded.has(key.id))
   }
 
   private sortKeys(): void {

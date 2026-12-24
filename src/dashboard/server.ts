@@ -14,6 +14,7 @@ import { ConfigStore } from '../storage/config-store.js'
 import { NtfyNotifier } from '../notification/ntfy.js'
 import { OpenCodeUsageStore } from '../storage/opencode-usage-store.js'
 import type { UsagePoller } from '../usage/usage-poller.js'
+import { isDashboardAuthorized, isSameOrigin, type AuthSettings } from '../auth.js'
 import {
   RoutingStrategy,
   ROUTING_STRATEGIES,
@@ -26,8 +27,12 @@ const PUBLIC_DIR = path.join(__dirname, 'public')
 
 const FETCH_TIMEOUT_MS = 8_000
 
-async function fetchJson(url: string, signal: AbortSignal): Promise<{ data?: Array<{ id?: string }> }> {
-  const res = await fetch(url, { signal })
+async function fetchJson(
+  url: string,
+  signal: AbortSignal,
+  headers: Record<string, string> = {},
+): Promise<{ data?: Array<{ id?: string }> }> {
+  const res = await fetch(url, { signal, headers })
   if (!res.ok) throw new Error(`upstream returned HTTP ${res.status}`)
   return res.json() as Promise<{ data?: Array<{ id?: string }> }>
 }
@@ -69,6 +74,7 @@ export class DashboardServer {
     private configStore: ConfigStore,
     private notifier: NtfyNotifier,
     private usagePoller: UsagePoller,
+    private auth: AuthSettings = {},
   ) {
     this.port = port
     this.openCodeUsageStore = new OpenCodeUsageStore()
@@ -77,19 +83,44 @@ export class DashboardServer {
     this.setupRoutes()
   }
 
+  /** The dashboard's own calls to the proxy must carry the client token when one is required. */
+  private proxyHeaders(): Record<string, string> {
+    return this.auth.clientToken ? { Authorization: `Bearer ${this.auth.clientToken}` } : {}
+  }
+
   private setupRoutes(): void {
+    // Registered ahead of the auth middleware: the plugin and restart-router.sh
+    // probe it without credentials. Key counts still need the password.
+    this.app.get('/healthz', (req, res) => {
+      res.json({
+        ok: true,
+        ...(isDashboardAuthorized(req.headers, this.auth.dashboardPassword)
+          ? {
+              keys: this.keyManager.getKeys().length,
+              activeKeys: this.keyManager.getActiveKeys().length,
+            }
+          : {}),
+      })
+    })
+
+    // Everything registered after this (static files, the API) requires the password.
+    this.app.use((req, res, next) => {
+      if (!isDashboardAuthorized(req.headers, this.auth.dashboardPassword)) {
+        res.set('WWW-Authenticate', 'Basic realm="opencode-go-multi-auth", charset="UTF-8"')
+        res.status(401).json({ error: 'Unauthorized' })
+        return
+      }
+      if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !isSameOrigin(req.headers)) {
+        res.status(403).json({ error: 'Cross-origin request blocked' })
+        return
+      }
+      next()
+    })
+
     this.app.use(express.static(PUBLIC_DIR))
 
     this.app.get('/favicon.ico', (_req, res) => {
       res.redirect('/favicon.svg')
-    })
-
-    this.app.get('/healthz', (_req, res) => {
-      res.json({
-        ok: true,
-        keys: this.keyManager.getKeys().length,
-        activeKeys: this.keyManager.getActiveKeys().length,
-      })
     })
 
     this.app.get('/api/keys', wrap(async (_req, res) => {
@@ -237,8 +268,8 @@ export class DashboardServer {
         const proxy = `http://127.0.0.1:${this.proxyPort}`
         const signal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
         const [goRes, zenRes] = await Promise.allSettled([
-          fetchJson(`${proxy}/v1/models`, signal).then(j => (j.data || []).map(m => m.id).filter(Boolean) as string[]),
-          fetchJson(`${proxy}/zen/v1/models`, signal).then(j => (j.data || []).map(m => m.id).filter(Boolean) as string[]),
+          fetchJson(`${proxy}/v1/models`, signal, this.proxyHeaders()).then(j => (j.data || []).map(m => m.id).filter(Boolean) as string[]),
+          fetchJson(`${proxy}/zen/v1/models`, signal, this.proxyHeaders()).then(j => (j.data || []).map(m => m.id).filter(Boolean) as string[]),
         ])
         res.json({
           go: goRes.status === 'fulfilled' ? goRes.value : [],
@@ -268,7 +299,7 @@ export class DashboardServer {
       let live: string[] = []
       let liveError: string | null = null
       try {
-        const json = await fetchJson(`${proxy}/zen/v1/models`, signal)
+        const json = await fetchJson(`${proxy}/zen/v1/models`, signal, this.proxyHeaders())
         live = (json.data || []).map(m => m.id).filter(Boolean) as string[]
       } catch (err) {
         liveError = err instanceof Error ? err.message : String(err)
@@ -320,9 +351,15 @@ export class DashboardServer {
       const start = Date.now()
       try {
         const upstreamRes = await fetch(`http://127.0.0.1:${this.proxyPort}/v1/models`, {
+          // no-cache: a test must reach the upstream, not the proxy's catalog cache.
           headers: {
-            'x-api-key': key.key,
-            'Authorization': `Bearer ${key.key}`,
+            'Cache-Control': 'no-cache',
+            ...(this.auth.clientToken
+              ? this.proxyHeaders()
+              : {
+                  'x-api-key': key.key,
+                  'Authorization': `Bearer ${key.key}`,
+                }),
           },
           signal: AbortSignal.timeout(10000),
         })
@@ -366,7 +403,8 @@ export class DashboardServer {
 
   async start(): Promise<http.Server> {
     return new Promise((resolve, reject) => {
-      this.server = this.app.listen(this.port, () => {
+      // Loopback only: the dashboard has no auth and can add/delete keys.
+      this.server = this.app.listen(this.port, '127.0.0.1', () => {
         resolve(this.server!)
       })
       this.server.on('error', (err) => reject(err))
@@ -409,6 +447,7 @@ export class DashboardServer {
       weight: key.weight,
       addedAt: key.addedAt,
       cooldownUntil: key.cooldownUntil,
+      zenCooldownUntil: key.zenCooldownUntil,
       health: this.circuitBreaker.getState(key.id),
       requestCount: key.requestCount,
       successCount: key.successCount,

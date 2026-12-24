@@ -22,8 +22,13 @@ export class LogStream {
     this.onChange = onChange
   }
 
-  attach(server: http.Server): void {
-    this.wss = new WebSocketServer({ server, path: '/ws/logs' })
+  /** `authorize` gates the WebSocket upgrade, which Express middleware never sees. */
+  attach(server: http.Server, authorize?: (req: http.IncomingMessage) => boolean): void {
+    this.wss = new WebSocketServer({
+      server,
+      path: '/ws/logs',
+      verifyClient: (info: { req: http.IncomingMessage }) => (authorize ? authorize(info.req) : true),
+    })
 
     this.wss.on('connection', (ws) => {
       this.clients.add(ws)

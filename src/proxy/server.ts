@@ -13,9 +13,13 @@ import {
   type ApiKey,
   type KeySelection,
   type QuotaErrorSignal,
+  type UpstreamName,
 } from '../router/types.js'
+import { isClientAuthorized } from '../auth.js'
+import { deriveConversationId } from './session-id.js'
 import { buildUpstreamHeaders, extractCacheHeaders } from './header-passthrough.js'
-import { isChatCompletionsPath, toResponsesPath, toResponsesRequestBody, toChatCompletion, SseTranslator } from './zen-responses.js'
+import { isChatCompletionsPath, toResponsesPath, toResponsesRequestBody } from './zen-responses.js'
+import { adapterForPath, chatAdapter, type ResponsesAdapter, type StreamTranslator } from './responses-adapter.js'
 import { isQuota429, resolveCooldownMs } from './quota-detector.js'
 import { parseUsageData } from './response-parser.js'
 import { estimateCost } from './rate-card.js'
@@ -30,6 +34,19 @@ export interface ProxyServerConfig {
   fallbackCooldownMs: number
   keepAliveTimeoutMs: number
   headersTimeoutMs: number
+  /** When set, clients must present it; their own credentials are replaced by pooled keys anyway. */
+  clientToken?: string
+  /** Go models served through the Responses API; chat and Messages requests for them are translated. */
+  goResponsesModels?: string[]
+  /** How long the merged /v1/models catalog is reused. Default 60s. */
+  modelsCacheTtlMs?: number
+}
+
+const MODELS_CACHE_TTL_MS = 60_000
+
+interface ModelList {
+  object: string
+  data: unknown[]
 }
 
 interface RequestPreparation {
@@ -88,6 +105,8 @@ export class ProxyServer {
   // must use the Responses API. Learned on the first 500 per model per
   // process; a restart forgets it and re-learns if Zen ever fixes the route.
   private readonly zenResponsesModelMemo = new Map<string, boolean>()
+  private readonly modelListCache = new Map<string, { keyIds: string; expiresAt: number; list: Promise<ModelList | null> }>()
+  private readonly responsesModels: Set<string>
 
   constructor(
     config: ProxyServerConfig,
@@ -100,6 +119,7 @@ export class ProxyServer {
     private notifier: NtfyNotifier = new NtfyNotifier(),
   ) {
     this.config = config
+    this.responsesModels = new Set(config.goResponsesModels ?? [])
     this.sessionAffinity = new SessionAffinityStore()
   }
 
@@ -112,13 +132,75 @@ export class ProxyServer {
         ? this.config.requestTimeoutMs
         : 0
       this.server.on('error', (err) => reject(err))
-      this.server.listen(this.config.port, () => resolve())
+      // Loopback only: the proxy injects pooled keys and has no client auth.
+      this.server.listen(this.config.port, '127.0.0.1', () => resolve())
     })
   }
 
+  // One slow or dead key must not delay every catalog request, so the union is
+  // reused for a short TTL. Concurrent misses share one fetch, and a fetch that
+  // fails on every key is not cached.
+  private mergedModelList(
+    upstreamName: UpstreamName,
+    upstreamUrl: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<ModelList | null> {
+    const keys = this.keyManager.getActiveKeys(upstreamName)
+    // Compared on read so an added, removed or drained key shows up at once.
+    const keyIds = keys.map((key) => key.id).join(',')
+    const cached = this.modelListCache.get(upstreamUrl)
+    const forceRefresh = /\bno-cache\b/i.test(getHeader(headers, 'cache-control') ?? '')
+    if (cached && !forceRefresh && cached.keyIds === keyIds && cached.expiresAt > Date.now()) return cached.list
+
+    const entry = { keyIds, expiresAt: Infinity, list: this.fetchMergedModelList(keys, upstreamUrl, headers) }
+    this.modelListCache.set(upstreamUrl, entry)
+    void entry.list.then((list) => {
+      if (list) entry.expiresAt = Date.now() + (this.config.modelsCacheTtlMs ?? MODELS_CACHE_TTL_MS)
+      else if (this.modelListCache.get(upstreamUrl) === entry) this.modelListCache.delete(upstreamUrl)
+    })
+    return entry.list
+  }
+
+  private async fetchMergedModelList(
+    keys: ApiKey[],
+    upstreamUrl: string,
+    headers: Record<string, string | string[] | undefined>,
+  ): Promise<ModelList | null> {
+    const byId = new Map<string, unknown>()
+    const host = new URL(upstreamUrl).host
+    await Promise.all(keys.map(async (key) => {
+      try {
+        const url = buildUpstreamUrl(upstreamUrl, '/v1/models')
+        const r = await fetch(url, {
+          method: 'GET',
+          headers: buildUpstreamHeaders(headers, key.key, host),
+          signal: AbortSignal.timeout(15000),
+        })
+        if (!r.ok) return
+        const j = (await r.json()) as { data?: Array<Record<string, unknown>> }
+        for (const m of j.data ?? []) {
+          const id = m.id as string | undefined
+          if (id && !byId.has(id)) byId.set(id, m)
+        }
+      } catch {
+        // One key failing must not empty the catalog; the others still serve.
+      }
+    }))
+    if (!byId.size) return null
+    return { object: 'list', data: [...byId.values()] }
+  }
+
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
+    if (!isClientAuthorized(req.headers, this.config.clientToken)) {
+      res.writeHead(401, { 'content-type': 'application/json', 'www-authenticate': 'Bearer' })
+      res.end(JSON.stringify({ error: 'Unauthorized' }))
+      req.resume()
+      return
+    }
+
     const targetPath = req.url?.split('?')[0] || '/'
     const isZenRequest = targetPath === '/zen' || targetPath.startsWith('/zen/')
+    const upstreamName: UpstreamName = isZenRequest ? 'zen' : 'go'
     const upstreamUrl = isZenRequest ? this.config.upstreamUrlZen : this.config.upstreamUrl
     const upstream = new URL(upstreamUrl)
     if (isZenRequest && req.url) {
@@ -130,7 +212,9 @@ export class ProxyServer {
     // upstream proves their chat/completions route is dead; a model remembered
     // here is translated up front so it pays no second round trip.
     let translateZenResponses: boolean = false
-    let includeUsage: boolean = false
+    // The adapter that serves this request from the upstream Responses API, set
+    // for Zen's Responses-only models and for the configured Go models.
+    let adapter: ResponsesAdapter | null = null
     const headers = req.headers as Record<string, string | string[] | undefined>
     const body = await this.readBody(req)
     if (body === null) {
@@ -153,11 +237,48 @@ export class ProxyServer {
         requestBody = translatedBody
         req.url = toResponsesPath(req.url)
         translateZenResponses = true
-        includeUsage = this.bodyRequestsUsage(body)
+        adapter = chatAdapter({ native: false })
+      }
+    }
+    // Go models served through the Responses API so the per-message `phase` tag
+    // reaches them; `*` in the list means every model. A request that cannot be
+    // translated is forwarded untouched.
+    const servedViaResponses = Boolean(requestModel) && (this.responsesModels.has('*') || this.responsesModels.has(requestModel as string))
+    if (!isZenRequest && req.method === 'POST' && req.url && requestModel && servedViaResponses) {
+      const goAdapter = adapterForPath(targetPath)
+      const translatedBody = goAdapter?.translateRequest(body)
+      if (goAdapter && translatedBody) {
+        requestBody = translatedBody
+        req.url = goAdapter.upstreamUrl(req.url)
+        adapter = goAdapter
+      } else if (goAdapter) {
+        // Without the translation the model loses its phase tags, so a request
+        // that falls back to pass-through is worth a log line.
+        this.logStream.emit(this.logger, 'warn', `Translation skipped for "${requestModel}": request has content with no Responses equivalent`, {
+          method: req.method,
+          path: targetPath,
+          model: requestModel,
+          upstream: 'go',
+        })
+      }
+    }
+    const isGoTranslated = adapter !== null && !isZenRequest
+
+    // Model catalogs are per-workspace: a model enabled on one pooled key may be
+    // absent from another key's catalog. Serve the models list as the union
+    // across keys, so newly enabled or released models appear without a restart.
+    // Falls through to single-key forwarding if every catalog fetch fails.
+    if (req.method === 'GET' && (targetPath === '/v1/models' || targetPath === '/zen/v1/models')) {
+      const merged = await this.mergedModelList(upstreamName, upstreamUrl, headers)
+      if (merged) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify(merged))
+        return
       }
     }
 
-    let prepared = this.prepareRequest(requestBody, targetPath)
+    // A translated Go body is a Responses request: stream_options does not exist there.
+    let prepared = this.prepareRequest(requestBody, isGoTranslated ? '/responses' : targetPath)
     const cacheHeaders = extractCacheHeaders(headers)
     const sessionKey = this.sessionAffinity.extractSessionKey(headers)
     const upstreamSessionId = getHeader(headers, 'x-session-id')
@@ -170,7 +291,7 @@ export class ProxyServer {
     // key's circuit breaker, so one unroutable model cannot open every breaker
     // in the pool and take healthy keys out of rotation for unrelated traffic.
     let upstreamServerErrorSeen = false
-    const totalKeys = this.keyManager.getActiveKeys().length
+    const totalKeys = this.keyManager.getActiveKeys(upstreamName).length
     const maxAttempts = totalKeys || 1
     let lastError = 'All API keys exhausted'
 
@@ -200,7 +321,7 @@ export class ProxyServer {
       if (upstreamAbortController.signal.aborted) {
         return
       }
-      const decision = this.selectKey(sessionKey, attemptedKeyIds)
+      const decision = this.selectKey(sessionKey, attemptedKeyIds, upstreamName)
 
       if (!decision) {
         if (this.keyManager.getKeys().some((key) => key.enabled)) {
@@ -222,6 +343,10 @@ export class ProxyServer {
       Object.assign(upstreamHeaders, cacheHeaders)
       if (upstreamSessionId) {
         upstreamHeaders['x-session-id'] = upstreamSessionId
+      }
+      // Go refuses POSTs without x-opencode-session; fill it in for clients that do not send one.
+      if (!isZenRequest && req.method === 'POST' && !getHeader(headers, 'x-opencode-session')) {
+        upstreamHeaders['x-opencode-session'] = upstreamSessionId ?? deriveConversationId(body)
       }
 
       const startTime = Date.now()
@@ -262,11 +387,11 @@ export class ProxyServer {
             const attemptBody: Buffer = requestBody
             const attemptPrepared: RequestPreparation = prepared
             const attemptTranslated: boolean = translateZenResponses
-            const attemptIncludeUsage: boolean = includeUsage
+            const attemptAdapter: ResponsesAdapter | null = adapter
             requestBody = translatedBody
             req.url = toResponsesPath(req.url)
             translateZenResponses = true
-            includeUsage = this.bodyRequestsUsage(body)
+            adapter = chatAdapter({ native: false })
             prepared = this.prepareRequest(requestBody, targetPath)
             upstreamRes.body?.cancel().catch(() => {})
             this.logStream.emit(this.logger, 'warn',
@@ -308,7 +433,7 @@ export class ProxyServer {
               requestBody = attemptBody
               prepared = attemptPrepared
               translateZenResponses = attemptTranslated
-              includeUsage = attemptIncludeUsage
+              adapter = attemptAdapter
             }
             upstreamRes = translatedRes
             duration = Date.now() - startTime
@@ -320,7 +445,7 @@ export class ProxyServer {
           const responseBody = await responseTextPromise
           const isQuota = isQuota429(upstreamRes.status, Object.fromEntries(upstreamRes.headers), responseBody)
           if (isQuota) {
-            const remainingKeys = this.keyManager.getActiveKeys().filter((entry) => entry.id !== key.id && !attemptedKeyIds.has(entry.id)).length
+            const remainingKeys = this.keyManager.getActiveKeys(upstreamName).filter((entry) => entry.id !== key.id && !attemptedKeyIds.has(entry.id)).length
             const now = Date.now()
             const headerCooldownMs = resolveCooldownMs(Object.fromEntries(upstreamRes.headers), responseBody, now, this.config.fallbackCooldownMs)
             const resetAt = now + headerCooldownMs
@@ -331,7 +456,7 @@ export class ProxyServer {
               resetAt,
               message: this.extractQuotaMessage(responseBody, upstreamRes.status),
             }
-            this.keyManager.markExhausted(key.id, headerCooldownMs, signal)
+            this.keyManager.markExhausted(key.id, headerCooldownMs, signal, upstreamName)
             this.keyManager.recordRequest(key.id, {
               statusCode: upstreamRes.status,
               durationMs: duration,
@@ -346,7 +471,7 @@ export class ProxyServer {
             this.logStream.emit(
               this.logger,
               'warn',
-              `Key "${key.alias}" quota exhausted (HTTP ${upstreamRes.status}), cooldown ${cooldownHours}h, failing over`,
+              `Key "${key.alias}" quota exhausted on ${upstreamName} (HTTP ${upstreamRes.status}), ${upstreamName} cooldown ${cooldownHours}h, failing over`,
               {
                 method: req.method,
                 path: targetPath,
@@ -362,13 +487,39 @@ export class ProxyServer {
                 cooldownMs: headerCooldownMs,
                 quotaError: signal,
                 attempt: attempt + 1,
-                upstream: isZenRequest ? 'zen' : 'go',
+                upstream: upstreamName,
               },
             )
 
             if (remainingKeys === 0) {
               await this.notifier.allKeysExhausted(this.keyManager.getKeys().filter((entry) => entry.enabled).length)
             }
+            continue
+          }
+        }
+
+        // Model access is per-workspace: one pooled key's workspace may have a
+        // model disabled while another's has it enabled. A 403 saying so is a
+        // property of this key, not of the request, so fail over to the next
+        // key instead of returning the denial. When every key denies the
+        // model, the last response falls through to the normal return below.
+        if (upstreamRes.status === 403 && attempt < maxAttempts - 1) {
+          const deniedBody = await responseTextPromise
+          if (/model access is disabled/i.test(deniedBody)) {
+            this.keyManager.recordRequest(key.id, {
+              statusCode: upstreamRes.status,
+              durationMs: duration,
+              model: prepared.model,
+              sessionId: upstreamSessionId ?? sessionKey ?? null,
+              successful: false,
+            })
+            attemptedKeyIds.add(key.id)
+            this.logStream.emit(this.logger, 'warn',
+              `Key "${key.alias}" denied model ${prepared.model ?? '?'} on ${upstreamName} (HTTP 403), failing over`, {
+                method: req.method, path: targetPath, statusCode: 403, keyAlias: key.alias, keyId: key.id,
+                model: prepared.model, strategy, routeReason: reason, upstream: upstreamName,
+              })
+            upstreamRes.body?.cancel().catch(() => {})
             continue
           }
         }
@@ -415,13 +566,13 @@ export class ProxyServer {
         }
 
         const responseHeaders = this.buildResponseHeaders(upstreamRes)
-        if (translateZenResponses && upstreamRes.status < 400 && upstreamRes.body) {
+        if (adapter && upstreamRes.status < 400 && upstreamRes.body) {
           res.writeHead(upstreamRes.status, responseHeaders)
           if (prepared.stream) {
-            await this.pipeTranslatedZenStream(upstreamRes.body, res, includeUsage)
+            await this.pipeTranslatedStream(upstreamRes.body, res, adapter.createStream(body))
           } else {
             const translatedBody = await responseTextPromise
-            res.end(toChatCompletion(translatedBody))
+            res.end(adapter.translateJson(translatedBody, body))
             responseTextPromise = Promise.resolve(translatedBody)
           }
         } else {
@@ -478,6 +629,7 @@ export class ProxyServer {
           cost,
           costEstimated,
           upstream: isZenRequest ? 'zen' : 'go',
+          ...(adapter ? { translation: `${adapter.name}->responses` } : {}),
         })
         return
       } catch (err) {
@@ -515,14 +667,14 @@ export class ProxyServer {
     res.end(JSON.stringify({ error: 'All API keys failed', detail: lastError }))
   }
 
-  private selectKey(sessionKey: string | undefined, attemptedKeyIds: Set<string>): RoutingDecision | null {
+  private selectKey(sessionKey: string | undefined, attemptedKeyIds: Set<string>, upstream: UpstreamName): RoutingDecision | null {
     const strategy = normalizeRoutingStrategy(this.getStrategy())
 
     if (sessionKey) {
       const preferredId = this.sessionAffinity.getPreferredKey(sessionKey)
       if (preferredId && !attemptedKeyIds.has(preferredId)) {
         const preferredKey = this.keyManager.getKeyById(preferredId)
-        if (preferredKey && preferredKey.enabled && preferredKey.status === 'active' && this.circuitBreaker.isAvailable(preferredId)) {
+        if (preferredKey && this.keyManager.isAvailableFor(preferredKey, upstream) && this.circuitBreaker.isAvailable(preferredId)) {
           return {
             key: preferredKey,
             reason: `Sticky session reused warm account ${preferredKey.alias}.`,
@@ -535,6 +687,7 @@ export class ProxyServer {
 
     const selection = this.keyManager.getNextKey(strategy, {
       excludeKeyIds: attemptedKeyIds,
+      upstream,
     })
     if (!selection) return null
 
@@ -592,18 +745,6 @@ export class ProxyServer {
     }
   }
 
-  // Whether the caller opted into usage reporting on a streaming request.
-  // The translated Responses request does not carry stream_options, so the
-  // original chat/completions body is the only place this signal survives.
-  private bodyRequestsUsage(body: Buffer): boolean {
-    try {
-      const json = JSON.parse(body.toString('utf8')) as Record<string, unknown>
-      return Boolean(typeof json.stream_options === 'object' && json.stream_options && (json.stream_options as Record<string, unknown>).include_usage)
-    } catch {
-      return false
-    }
-  }
-
   private extractModelName(body: Buffer): string | null {
     try {
       const json = JSON.parse(body.toString('utf8')) as Record<string, unknown>
@@ -629,10 +770,9 @@ export class ProxyServer {
     return responseHeaders
   }
 
-  /** Pipe a Zen Responses SSE stream to the client as chat.completion.chunk frames. */
-  private async pipeTranslatedZenStream(body: ReadableStream<Uint8Array>, res: http.ServerResponse, includeUsage = false): Promise<void> {
+  /** Pipe an upstream Responses SSE stream to the client in the client's own protocol. */
+  private async pipeTranslatedStream(body: ReadableStream<Uint8Array>, res: http.ServerResponse, translator: StreamTranslator): Promise<void> {
     const reader = body.getReader()
-    const translator = new SseTranslator(includeUsage)
     const decoder = new TextDecoder()
     let buffered = ''
 

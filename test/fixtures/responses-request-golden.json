@@ -1,0 +1,441 @@
+{
+  "_about": "Request bodies as the translators produced them BEFORE tool-name shortening existed (captured from the previous implementation). Names of 64 characters or fewer must still serialize byte for byte like this.",
+  "chatNative": {
+    "model": "muse-ember-1.1-free",
+    "input": [
+      {
+        "type": "message",
+        "role": "developer",
+        "content": "You are a coding agent."
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Fix the tests."
+          }
+        ]
+      },
+      {
+        "type": "reasoning",
+        "encrypted_content": "ENCRYPTED-BLOB",
+        "summary": [],
+        "id": "rs_aaa:rs_bbb"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "phase": "commentary",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Running the suite first."
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "id": "fc_01abc",
+        "call_id": "call_01abc",
+        "name": "bash",
+        "arguments": "{\"command\":\"ls\"}",
+        "status": "completed"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_01abc",
+        "output": "a.py"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "phase": "final_answer",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "All fixed."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Thanks."
+          }
+        ]
+      }
+    ],
+    "max_output_tokens": 32000,
+    "stream": true,
+    "reasoning": {
+      "effort": "max"
+    },
+    "store": false,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "bash",
+        "description": "Run a command",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          }
+        },
+        "strict": false
+      }
+    ]
+  },
+  "chatZen": {
+    "model": "muse-ember-1.1-free",
+    "input": [
+      {
+        "role": "system",
+        "content": "You are a coding agent."
+      },
+      {
+        "role": "user",
+        "content": "Fix the tests."
+      },
+      {
+        "type": "reasoning",
+        "encrypted_content": "ENCRYPTED-BLOB",
+        "summary": [],
+        "id": "rs_aaa:rs_bbb"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "phase": "commentary",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Running the suite first."
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_01abc",
+        "name": "bash",
+        "arguments": "{\"command\":\"ls\"}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_01abc",
+        "output": "a.py"
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "phase": "final_answer",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "All fixed."
+          }
+        ]
+      },
+      {
+        "role": "user",
+        "content": "Thanks."
+      }
+    ],
+    "max_output_tokens": 32000,
+    "stream": true,
+    "reasoning": {
+      "effort": "max"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "name": "bash",
+        "description": "Run a command",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          }
+        }
+      }
+    ]
+  },
+  "messages": {
+    "model": "muse-ember-1.1-free",
+    "input": [
+      {
+        "type": "message",
+        "role": "developer",
+        "content": "You are Claude Code.\n\nBe brief."
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Fix the tests."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "phase": "commentary",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Running the suite."
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "id": "toolu_01",
+        "call_id": "toolu_01",
+        "name": "Bash",
+        "arguments": "{\"command\":\"ls\"}",
+        "status": "completed"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "toolu_01",
+        "output": "a.py\nb.py"
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "continue"
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "phase": "final_answer",
+        "content": [
+          {
+            "type": "output_text",
+            "text": "Fixed."
+          }
+        ]
+      },
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "Thanks."
+          }
+        ]
+      }
+    ],
+    "store": false,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "max_output_tokens": 8000,
+    "stream": true,
+    "tools": [
+      {
+        "type": "function",
+        "name": "Bash",
+        "description": "Run a command",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "command": {
+              "type": "string"
+            }
+          }
+        },
+        "strict": false
+      }
+    ],
+    "tool_choice": "required"
+  },
+  "chatAllSitesNative": {
+    "model": "muse-ember-1.1-free",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "go"
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "id": "fc_1",
+        "call_id": "call_1",
+        "name": "bash",
+        "arguments": "{\"a\":1}",
+        "status": "completed"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "ok"
+      },
+      {
+        "role": "function",
+        "name": "bash",
+        "content": "legacy result"
+      },
+      {
+        "role": "function",
+        "name": "bash",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "legacy parts"
+          }
+        ]
+      }
+    ],
+    "stream": false,
+    "tool_choice": {
+      "type": "function",
+      "name": "bash"
+    },
+    "store": false,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "tools": [
+      {
+        "type": "function",
+        "name": "bash",
+        "description": "Run a command",
+        "parameters": {
+          "type": "object"
+        },
+        "strict": false
+      }
+    ]
+  },
+  "chatAllSitesZen": {
+    "model": "muse-ember-1.1-free",
+    "input": [
+      {
+        "role": "user",
+        "content": "go"
+      },
+      {
+        "type": "function_call",
+        "call_id": "call_1",
+        "name": "bash",
+        "arguments": "{\"a\":1}"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "call_1",
+        "output": "ok"
+      },
+      {
+        "role": "function",
+        "name": "bash",
+        "content": "legacy result"
+      },
+      {
+        "role": "function",
+        "name": "bash",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "legacy parts"
+          }
+        ]
+      }
+    ],
+    "stream": false,
+    "tool_choice": {
+      "type": "function",
+      "name": "bash"
+    },
+    "tools": [
+      {
+        "type": "function",
+        "name": "bash",
+        "description": "Run a command",
+        "parameters": {
+          "type": "object"
+        }
+      }
+    ]
+  },
+  "messagesAllSites": {
+    "model": "muse-ember-1.1-free",
+    "input": [
+      {
+        "type": "message",
+        "role": "user",
+        "content": [
+          {
+            "type": "input_text",
+            "text": "go"
+          }
+        ]
+      },
+      {
+        "type": "function_call",
+        "id": "toolu_1",
+        "call_id": "toolu_1",
+        "name": "bash",
+        "arguments": "{\"a\":1}",
+        "status": "completed"
+      },
+      {
+        "type": "function_call_output",
+        "call_id": "toolu_1",
+        "output": "ok"
+      }
+    ],
+    "store": false,
+    "include": [
+      "reasoning.encrypted_content"
+    ],
+    "max_output_tokens": 100,
+    "stream": false,
+    "tools": [
+      {
+        "type": "function",
+        "name": "bash",
+        "description": "Run a command",
+        "parameters": {
+          "type": "object"
+        },
+        "strict": false
+      }
+    ],
+    "tool_choice": {
+      "type": "function",
+      "name": "bash"
+    }
+  }
+}
